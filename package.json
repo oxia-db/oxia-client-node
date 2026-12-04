@@ -20,7 +20,6 @@
     "metadata",
     "coordination",
     "distributed",
-    "grpc",
     "notifications"
   ],
   "type": "module",
@@ -35,33 +34,42 @@
   "files": [
     "dist",
     "src",
-    "proto",
+    "native/index.js",
+    "native/index.d.ts",
     "NOTICE"
   ],
   "engines": {
     "node": ">=20"
   },
+  "napi": {
+    "binaryName": "oxia",
+    "packageName": "@oxia-db/client",
+    "targets": [
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
   "scripts": {
-    "gen-proto": "bash gen-proto.sh",
+    "build:native": "napi build --platform --release --esm --output-dir native --js index.js --dts index.d.ts",
+    "build:native:debug": "napi build --platform --esm --output-dir native --js index.js --dts index.d.ts",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "biome check src test",
     "format": "biome format --write src test",
     "docs": "typedoc",
-    "prepublishOnly": "npm run gen-proto && npm run build"
-  },
-  "dependencies": {
-    "@bufbuild/protobuf": "^2.2.0",
-    "@grpc/grpc-js": "^1.12.0",
-    "@node-rs/xxhash": "^1.7.6",
-    "long": "^5.2.3"
+    "prepublishOnly": "npm run build"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
+    "@napi-rs/cli": "^3.11.1",
     "@types/node": "^24.0.0",
     "testcontainers": "^11.0.0",
-    "ts-proto": "^2.2.0",
     "typedoc": "^0.28.0",
     "typescript": "^6.0.0",
     "vitest": "^4.0.0"

@@ -28,53 +28,53 @@ If you have questions regarding Oxia, feel free to start a new discussion: https
 
 ## Development setup
 
+The client is the Rust crate in `rust/`, a thin layer over the
+[Oxia Rust client](https://crates.io/crates/oxia-client), built into a
+native addon that the TypeScript code in `src/` loads.
+
 Requirements:
 
 * Node.js 20+
-* [protoc](https://protobuf.dev/installation/) (on macOS: `brew install protobuf`)
+* A Rust toolchain ([rustup](https://rustup.rs))
 * Docker (for integration tests via testcontainers)
 
-Install dependencies:
+Install dependencies and build the addon:
 
 ```bash
 npm ci
+npm run build:native:debug   # or `npm run build:native` for a release build
 ```
 
-Generate the protobuf bindings (required once after cloning, and any time
-the proto files change):
-
-```bash
-npm run gen-proto
-```
+The build writes the addon to `native/oxia.<platform>.node` and regenerates
+its loader and typings, `native/index.js` and `native/index.d.ts`. Those two
+are committed, and CI checks they are current: rebuild and commit them after
+changing the Rust API, and after bumping the version in `package.json`.
 
 ## Running tests
 
 ```bash
-# Full suite (integration tests spin up the oxia/oxia:latest container)
+# Full suite (integration tests spin up the oxia/oxia:nightly-beta container)
 npm test
 
-# Unit-only (no Docker required)
-npx vitest run test/compare.test.ts
+# Without Docker: run the `oxia` binary of an Oxia release (v0.18.0 or later)
+OXIA_BIN=/path/to/oxia npm test
 
 # Watch mode while iterating
 npm run test:watch
 ```
 
+The tests load the addon as last built, so rebuild it after changing the
+Rust code.
+
 ## Linting and formatting
 
-Biome handles both:
+Biome handles the TypeScript code, `cargo` the Rust code:
 
 ```bash
 npm run lint        # check only
 npm run format      # rewrite in place
-```
-
-## Regenerating protobuf bindings
-
-If the Oxia proto definitions change:
-
-```bash
-npm run gen-proto
+cargo fmt
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Submitting changes

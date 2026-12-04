@@ -6,9 +6,6 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
-import { toNumber, toOptionalNumber, toOptionalString } from './internal/longs.js';
-import { KeyComparisonType, type Version as PbVersion } from './proto/generated/client.js';
-
 /**
  * Key comparison mode for {@link OxiaClient.get}.
  *
@@ -25,15 +22,15 @@ import { KeyComparisonType, type Version as PbVersion } from './proto/generated/
  */
 export const ComparisonType = {
   /** Exact match. */
-  EQUAL: KeyComparisonType.EQUAL,
+  EQUAL: 0,
   /** Highest key `<=` the supplied key. */
-  FLOOR: KeyComparisonType.FLOOR,
+  FLOOR: 1,
   /** Lowest key `>=` the supplied key. */
-  CEILING: KeyComparisonType.CEILING,
+  CEILING: 2,
   /** Highest key strictly `<` the supplied key. */
-  LOWER: KeyComparisonType.LOWER,
+  LOWER: 3,
   /** Lowest key strictly `>` the supplied key. */
-  HIGHER: KeyComparisonType.HIGHER,
+  HIGHER: 4,
 } as const;
 export type ComparisonType = (typeof ComparisonType)[keyof typeof ComparisonType];
 
@@ -106,18 +103,6 @@ export class Version {
   isEphemeral(): boolean {
     return this.sessionId !== undefined;
   }
-}
-
-/** @internal */
-export function versionFromProto(pb: PbVersion): Version {
-  return new Version({
-    versionId: toNumber(pb.versionId),
-    modificationsCount: toNumber(pb.modificationsCount),
-    createdTimestamp: new Date(toNumber(pb.createdTimestamp)),
-    modifiedTimestamp: new Date(toNumber(pb.modifiedTimestamp)),
-    sessionId: toOptionalNumber(pb.sessionId),
-    clientIdentity: toOptionalString(pb.clientIdentity),
-  });
 }
 
 /** Result of {@link OxiaClient.put}. */
