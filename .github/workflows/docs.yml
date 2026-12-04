@@ -19,20 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '27.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
       - uses: actions/setup-node@v6
         with:
           node-version: 20
           cache: 'npm'
 
       - run: npm ci
-
-      - name: Generate proto code
-        run: npm run gen-proto
 
       - name: Build TypeDoc
         run: npm run docs

@@ -8,7 +8,12 @@
 
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Authentication, OxiaClient, TokenAuthentication } from '../src/index.js';
+import {
+  type Authentication,
+  InvalidOptionsError,
+  OxiaClient,
+  TokenAuthentication,
+} from '../src/index.js';
 import { OxiaContainer } from './oxiaContainer.js';
 
 describe('TokenAuthentication (unit)', () => {
@@ -27,6 +32,23 @@ describe('TokenAuthentication (unit)', () => {
   it('supports async token suppliers', async () => {
     const auth = new TokenAuthentication(async () => 'async-tok');
     expect(await auth.generateCredentials()).toEqual({ authorization: 'Bearer async-tok' });
+  });
+});
+
+describe('Authentication credentials', () => {
+  it('rejects anything but a single `authorization: Bearer` entry at connect', async () => {
+    for (const credentials of [
+      { 'x-my-header': 'value' },
+      { authorization: 'Basic abc' },
+      { authorization: 'Bearer abc', 'x-my-header': 'value' },
+    ]) {
+      // Checked before connecting, so no server is needed.
+      await expect(
+        OxiaClient.connect('127.0.0.1:1', {
+          authentication: { generateCredentials: () => credentials },
+        }),
+      ).rejects.toBeInstanceOf(InvalidOptionsError);
+    }
   });
 });
 
@@ -51,11 +73,11 @@ describe('Authentication interceptor', () => {
     await container.stop();
   });
 
-  it('invokes generateCredentials at least once per unary RPC issued by the user', async () => {
-    // The service-discovery stream and the session keepalive loop also
-    // trigger credential generation, so we can't pin an exact count.
-    // Instead, sample the counter before and after a few user-driven
-    // RPCs and assert it strictly grew.
+  it('invokes generateCredentials again as the user issues RPCs', async () => {
+    // Credentials are refreshed in the background, one refresh at a time,
+    // as requests are sent — and writes share a long-lived stream per
+    // shard — so we can't pin an exact count. Instead, sample the counter
+    // before and after a few user-driven RPCs and assert it strictly grew.
     const auth = new CountingAuth();
     const client = await OxiaClient.connect(serviceUrl, { authentication: auth });
     try {
@@ -65,7 +87,7 @@ describe('Authentication interceptor', () => {
       await client.get(key);
       await client.put(key, 'v2');
       await client.delete(key);
-      expect(auth.calls - before).toBeGreaterThanOrEqual(4);
+      expect(auth.calls).toBeGreaterThan(before);
     } finally {
       await client.close();
     }

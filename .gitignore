@@ -1,7 +1,8 @@
 node_modules
 dist
 docs
-src/proto/generated
+target
+native/*.node
 .DS_Store
 *.log
 .vscode

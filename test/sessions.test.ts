@@ -147,15 +147,10 @@ describe('OxiaClient — ephemeral records', () => {
     }
   });
 
-  it('rejects sessionTimeoutMs below 2s on the first ephemeral put (lazy session creation)', async () => {
-    const client = await OxiaClient.connect(serviceUrl, { sessionTimeoutMs: 1_999 });
-    try {
-      await expect(client.put(newKey(), 'v', { ephemeral: true })).rejects.toBeInstanceOf(
-        RangeError,
-      );
-    } finally {
-      await client.close();
-    }
+  it('rejects sessionTimeoutMs below 2s at connect', async () => {
+    await expect(
+      OxiaClient.connect(serviceUrl, { sessionTimeoutMs: 1_999 }),
+    ).rejects.toBeInstanceOf(RangeError);
   });
 
   it('heartbeat keeps the session alive past the session timeout window', async () => {

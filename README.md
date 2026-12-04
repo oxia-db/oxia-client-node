@@ -19,6 +19,11 @@ coordination system for large-scale distributed systems.
 ## Requirements
 
 * Node.js 20+
+* macOS (x64, arm64), Linux (x64, arm64; glibc 2.17+ or musl) or Windows (x64)
+
+The client is a thin wrapper around the [Oxia Rust client](https://crates.io/crates/oxia-client),
+which ships as a prebuilt native addon: `npm install` picks the package for the platform,
+`@oxia-db/client-<platform>`, from the optional dependencies.
 
 ## Install
 
@@ -54,7 +59,7 @@ await OxiaClient.connect('localhost:6648', {
   sessionTimeoutMs: 30_000,      // default: 30s; min 2000ms
   heartbeatIntervalMs: 3_000,    // default: ~sessionTimeoutMs/10, floored at 2s
   clientIdentifier: 'my-worker', // default: random UUID hex
-  requestTimeoutMs: 30_000,      // default: 30s; applied to unary RPCs only
+  requestTimeoutMs: 30_000,      // default: 30s; not applied to streams
   initTimeoutMs: 30_000,         // time to wait for the first shard map
   authentication: undefined,     // see "Authentication" below
 });
@@ -145,18 +150,22 @@ const client2 = await OxiaClient.connect('oxia.example.com:6648', {
 });
 ```
 
-You can also implement the `Authentication` interface directly to add
-arbitrary gRPC metadata headers to every outgoing RPC:
+You can also implement the `Authentication` interface directly. The
+credentials must be a single `authorization: Bearer <token>` entry:
 
 ```ts
 import type { Authentication } from '@oxia-db/client';
 
 class MyAuth implements Authentication {
-  generateCredentials() {
-    return { 'x-my-header': 'value' };
+  async generateCredentials() {
+    return { authorization: `Bearer ${await fetchTokenFromIdp()}` };
   }
 }
 ```
+
+The client obtains credentials when it connects, then refreshes them in
+the background as it sends requests, one refresh at a time; each request
+carries the latest token obtained so far.
 
 ## Errors
 

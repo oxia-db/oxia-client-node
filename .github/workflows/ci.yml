@@ -13,17 +13,34 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The release whose server binary the Windows tests run.
+  OXIA_VERSION: 0.18.0
+
 jobs:
+  rust:
+    name: Rust lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
   lint:
     name: Lint & typecheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '27.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/setup-node@v6
         with:
@@ -31,9 +48,6 @@ jobs:
           cache: 'npm'
 
       - run: npm ci
-
-      - name: Generate proto code
-        run: npm run gen-proto
 
       - name: Lint (biome)
         run: npm run lint
@@ -51,10 +65,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '27.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # The client itself is the Rust crate in rust/, built into the native
+      # addon that the TypeScript code loads.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-node@v6
         with:
@@ -63,13 +78,53 @@ jobs:
 
       - run: npm ci
 
-      - name: Generate proto code
-        run: npm run gen-proto
+      - name: Build the native addon
+        run: npm run build:native:debug
 
-      - name: Pre-pull oxia image
-        # testcontainers pulls on demand, but doing it up front keeps the
-        # per-test startup tight and surfaces registry issues cleanly.
-        run: docker pull oxia/oxia:latest
+      # The build regenerates the addon's loader and typings in native/,
+      # which are committed: they must match the Rust code and the package
+      # version.
+      - name: Check the committed bindings are current
+        run: git diff --exit-code -- native/
+
+      # testcontainers reuses whatever is already tagged locally and never
+      # re-pulls, so the image is refreshed explicitly before the tests.
+      - name: Pull the Oxia test image
+        run: docker pull oxia/oxia:nightly-beta
 
       - name: Run tests
         run: npm test
+
+  windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Build the native addon
+        run: npm run build:native:debug
+
+      # The runners have no Linux containers, so the tests run the server
+      # binary of an Oxia release instead (see test/oxiaContainer.ts).
+      - name: Download Oxia ${{ env.OXIA_VERSION }}
+        shell: bash
+        run: |
+          curl -sSfL -o oxia.tar.gz \
+            "https://github.com/oxia-db/oxia/releases/download/v${OXIA_VERSION}/oxia-oxia-windows-amd64.tar.gz"
+          mkdir oxia
+          tar -xzf oxia.tar.gz -C oxia
+          echo "OXIA_BIN=$(cygpath -w "$PWD/oxia/bin/oxia.exe")" >> "$GITHUB_ENV"
+
+      - name: Run basic tests
+        run: npx vitest run test/client.test.ts test/notifications.test.ts

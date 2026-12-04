@@ -18,12 +18,5 @@
     "notExported": true,
     "invalidLink": true,
     "notDocumented": false
-  },
-  "intentionallyNotExported": [
-    "KeyComparisonType.EQUAL",
-    "KeyComparisonType.FLOOR",
-    "KeyComparisonType.CEILING",
-    "KeyComparisonType.LOWER",
-    "KeyComparisonType.HIGHER"
-  ]
+  }
 }

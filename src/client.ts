@@ -6,7 +6,15 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
-import type Long from 'long';
+import { randomUUID } from 'node:crypto';
+import {
+  type NativeClient,
+  type GetResult as NativeGetResult,
+  type Notification as NativeNotification,
+  type Version as NativeVersion,
+  connect as nativeConnect,
+  TokenCache,
+} from '../native/index.js';
 import type { Authentication } from './auth.js';
 import {
   InvalidOptionsError,
@@ -15,33 +23,15 @@ import {
   SessionNotFoundError,
   UnexpectedVersionIdError,
 } from './exceptions.js';
-import { compareWithSlash } from './internal/compare.js';
-import { ConnectionPool } from './internal/connectionPool.js';
-import { fromNumber } from './internal/longs.js';
-import { mergeSorted } from './internal/mergeStreams.js';
-import { NotificationStream } from './internal/notifications.js';
-import { callUnary, firstStreamMessage } from './internal/rpc.js';
-import { SequenceUpdatesStream } from './internal/sequenceUpdates.js';
-import { type Leader, ServiceDiscovery } from './internal/serviceDiscovery.js';
-import { SessionManager } from './internal/sessions.js';
-import {
-  type KeyComparisonType,
-  type ListResponse,
-  type OxiaClientClient,
-  type PutResponse,
-  type RangeScanResponse,
-  type ReadResponse,
-  type SecondaryIndex,
-  Status,
-  type WriteResponse,
-} from './proto/generated/client.js';
+import { resolveHeartbeatIntervalMs } from './internal/sessions.js';
 import {
   type CloseableAsyncIterable,
-  ComparisonType,
+  type ComparisonType,
   type GetResult,
   type Notification,
+  type NotificationType,
   type PutResult,
-  versionFromProto,
+  Version,
 } from './types.js';
 
 export interface OxiaClientOptions {
@@ -57,7 +47,8 @@ export interface OxiaClientOptions {
   /**
    * Heartbeat cadence for keeping sessions alive. Must be < `sessionTimeoutMs`.
    * If unset, defaults to `max(sessionTimeoutMs / 10, 2000ms)`, capped at
-   * `sessionTimeoutMs - 1`.
+   * `sessionTimeoutMs - 1`. {@link OxiaClient.connect} rejects with a
+   * `RangeError` when this, or `sessionTimeoutMs`, is out of range.
    */
   heartbeatIntervalMs?: number;
   /**
@@ -66,14 +57,17 @@ export interface OxiaClientOptions {
    */
   clientIdentifier?: string;
   /**
-   * Deadline applied to every unary RPC (put, delete, session management).
-   * Streaming subscriptions (notifications, shard assignments, sequence
-   * updates, list, rangeScan) are left unbounded. Default: 30_000.
+   * Deadline applied to every operation that completes (put, get, delete,
+   * deleteRange, list, session management). Subscriptions (notifications,
+   * sequence updates) and the records of a `rangeScan` are left unbounded.
+   * Default: 30_000.
    */
   requestTimeoutMs?: number;
   /**
-   * Optional {@link Authentication} implementation whose credentials are
-   * attached as gRPC metadata on every outgoing RPC.
+   * Optional {@link Authentication} implementation that supplies the bearer
+   * token the client presents to the server. The credentials must be a
+   * single `authorization: Bearer <token>` entry: see
+   * {@link Authentication.generateCredentials}.
    */
   authentication?: Authentication;
 }
@@ -198,8 +192,9 @@ export interface SequenceUpdatesOptions {
  * Asynchronous client for the Oxia service.
  *
  * Build one with {@link OxiaClient.connect}. Call {@link OxiaClient.close}
- * when done to release the gRPC channels, stop the background
- * shard-assignment watcher, and cleanly tear down any open sessions.
+ * when done to release the connections, stop the client's background
+ * thread, and cleanly tear down any open sessions. Until then, the open
+ * client keeps the Node.js process alive.
  *
  * The client is safe to use from multiple async contexts — every
  * method is non-blocking and internally dispatches to the appropriate
@@ -218,19 +213,18 @@ export interface SequenceUpdatesOptions {
  * ```
  */
 export class OxiaClient {
-  private readonly pool: ConnectionPool;
-  private readonly discovery: ServiceDiscovery;
-  private readonly sessionManager: SessionManager;
+  private readonly native: NativeClient;
+  /**
+   * Holds the event loop open while the client is: the native client's
+   * connections live on a thread of their own, which Node.js does not
+   * wait for.
+   */
+  private readonly keepAlive: ReturnType<typeof setInterval>;
   private closed = false;
 
-  private constructor(
-    pool: ConnectionPool,
-    discovery: ServiceDiscovery,
-    sessionManager: SessionManager,
-  ) {
-    this.pool = pool;
-    this.discovery = discovery;
-    this.sessionManager = sessionManager;
+  private constructor(native: NativeClient) {
+    this.native = native;
+    this.keepAlive = setInterval(() => {}, KEEP_ALIVE_INTERVAL_MS);
   }
 
   /**
@@ -243,31 +237,37 @@ export class OxiaClient {
    * @param options See {@link OxiaClientOptions}.
    * @throws If the initial shard-assignment fetch does not complete
    *   within `initTimeoutMs`.
+   * @throws RangeError if `sessionTimeoutMs` or `heartbeatIntervalMs` is
+   *   out of range.
+   * @throws {@link InvalidOptionsError} if the credentials of
+   *   `authentication` are not a single bearer token.
    */
   static async connect(
     serviceAddress: string,
     options: OxiaClientOptions = {},
   ): Promise<OxiaClient> {
-    const namespace = options.namespace ?? 'default';
-    const pool = new ConnectionPool({
-      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
-      authentication: options.authentication,
-    });
-    const discovery = new ServiceDiscovery(pool, serviceAddress, namespace);
-    try {
-      await discovery.start(options.initTimeoutMs ?? 30_000);
-    } catch (err) {
-      await discovery.close();
-      pool.close();
-      throw err;
-    }
-    const sessionManager = new SessionManager({
-      discovery,
-      sessionTimeoutMs: options.sessionTimeoutMs ?? 30_000,
-      heartbeatIntervalMs: options.heartbeatIntervalMs,
-      clientIdentifier: options.clientIdentifier,
-    });
-    return new OxiaClient(pool, discovery, sessionManager);
+    const sessionTimeoutMs = options.sessionTimeoutMs ?? 30_000;
+    const heartbeatIntervalMs = resolveHeartbeatIntervalMs(
+      sessionTimeoutMs,
+      options.heartbeatIntervalMs,
+    );
+    const tokens =
+      options.authentication !== undefined ? await tokenCache(options.authentication) : undefined;
+    const native = await call(
+      nativeConnect(
+        {
+          serviceAddress,
+          namespace: options.namespace ?? 'default',
+          initTimeoutMs: options.initTimeoutMs ?? 30_000,
+          requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+          sessionTimeoutMs,
+          heartbeatIntervalMs,
+          clientIdentifier: options.clientIdentifier ?? randomUUID().replace(/-/g, ''),
+        },
+        tokens,
+      ),
+    );
+    return new OxiaClient(native);
   }
 
   /**
@@ -301,44 +301,8 @@ export class OxiaClient {
       }
     }
 
-    const leader = this.discovery.getLeaderForKey(key, opts.partitionKey);
-    const pr: {
-      key: string;
-      value: Uint8Array;
-      expectedVersionId?: Long;
-      partitionKey?: string;
-      sequenceKeyDelta: Long[];
-      secondaryIndexes: SecondaryIndex[];
-      sessionId?: Long;
-      clientIdentity?: string;
-    } = {
-      key,
-      value: coerceValue(value),
-      expectedVersionId:
-        opts.expectedVersionId !== undefined ? fromNumber(opts.expectedVersionId) : undefined,
-      partitionKey: opts.partitionKey,
-      sequenceKeyDelta: (opts.sequenceKeysDeltas ?? []).map(fromNumber),
-      secondaryIndexes: toSecondaryIndexes(opts.secondaryIndexes),
-    };
-    if (opts.ephemeral) {
-      const session = await this.sessionManager.getSession(leader.shard);
-      pr.sessionId = fromNumber(session.sessionId);
-      pr.clientIdentity = session.clientIdentifier;
-    }
-    const resp = await callUnary<WriteResponse>((cb) =>
-      leader.client.write(
-        {
-          shard: fromNumber(leader.shard),
-          puts: [pr],
-          deletes: [],
-          deleteRanges: [],
-        },
-        cb,
-      ),
-    );
-    const putRes = resp.puts[0];
-    checkStatus(putRes.status);
-    return toPutResult(key, putRes);
+    const result = await call(this.native.put(key, value, opts));
+    return { key: result.key, version: toVersion(result.version) };
   }
 
   /**
@@ -354,30 +318,7 @@ export class OxiaClient {
    */
   async delete(key: string, opts: DeleteOptions = {}): Promise<boolean> {
     this.ensureOpen();
-    const leader = this.discovery.getLeaderForKey(key, opts.partitionKey);
-    const resp = await callUnary<WriteResponse>((cb) =>
-      leader.client.write(
-        {
-          shard: fromNumber(leader.shard),
-          puts: [],
-          deletes: [
-            {
-              key,
-              expectedVersionId:
-                opts.expectedVersionId !== undefined
-                  ? fromNumber(opts.expectedVersionId)
-                  : undefined,
-            },
-          ],
-          deleteRanges: [],
-        },
-        cb,
-      ),
-    );
-    const st = resp.deletes[0].status;
-    if (st === Status.KEY_NOT_FOUND) return false;
-    checkStatus(st);
-    return true;
+    return await call(this.native.delete(key, opts));
   }
 
   /**
@@ -386,8 +327,8 @@ export class OxiaClient {
    * Without a `partitionKey` the operation is fanned out to every shard;
    * with one it targets a single shard.
    *
-   * Bounds are interpreted in Oxia's hierarchical key order —
-   * see https://oxia-db.github.io/docs/features/oxia-key-sorting
+   * Bounds are interpreted in the key order of the namespace — see
+   * https://oxia-db.github.io/docs/features/oxia-key-sorting
    *
    * @param minKeyInclusive Start of the range (inclusive).
    * @param maxKeyExclusive End of the range (exclusive).
@@ -399,32 +340,7 @@ export class OxiaClient {
     opts: DeleteRangeOptions = {},
   ): Promise<void> {
     this.ensureOpen();
-    const leaders =
-      opts.partitionKey !== undefined
-        ? [this.discovery.getLeaderForKey(opts.partitionKey, opts.partitionKey)]
-        : this.discovery.getAllShardLeaders();
-
-    await Promise.all(
-      leaders.map(async (leader) => {
-        const resp = await callUnary<WriteResponse>((cb) =>
-          leader.client.write(
-            {
-              shard: fromNumber(leader.shard),
-              puts: [],
-              deletes: [],
-              deleteRanges: [
-                {
-                  startInclusive: minKeyInclusive,
-                  endExclusive: maxKeyExclusive,
-                },
-              ],
-            },
-            cb,
-          ),
-        );
-        checkStatus(resp.deleteRanges[0].status);
-      }),
-    );
+    await call(this.native.deleteRange(minKeyInclusive, maxKeyExclusive, opts.partitionKey));
   }
 
   /**
@@ -433,7 +349,7 @@ export class OxiaClient {
    * With the default `EQUAL` comparison this is an exact-match lookup
    * on a single shard. With any other {@link ComparisonType} — or with
    * `useIndex` — the client fans out to every shard and picks the best
-   * match in hierarchical key order.
+   * match in the key order of the namespace.
    *
    * @param key  The key to look up. When `useIndex` is set, this is
    *   treated as a secondary key for that index.
@@ -443,61 +359,15 @@ export class OxiaClient {
    */
   async get(key: string, opts: GetOptions = {}): Promise<GetResult> {
     this.ensureOpen();
-    const cmp = opts.comparisonType ?? ComparisonType.EQUAL;
-    const includeValue = opts.includeValue ?? true;
-    const singleShard =
-      opts.partitionKey !== undefined ||
-      (cmp === ComparisonType.EQUAL && opts.useIndex === undefined);
-
-    if (singleShard) {
-      const leader = this.discovery.getLeaderForKey(key, opts.partitionKey);
-      return await getSingleShard(
-        leader.client,
-        leader.shard,
-        key,
-        cmp,
-        includeValue,
-        opts.useIndex,
-      );
-    }
-
-    // Non-EQUAL or secondary-index lookup without a partition key: fan out
-    // to every shard and pick the best match by hierarchical key order.
-    const leaders = this.discovery.getAllShardLeaders();
-    const settled = await Promise.allSettled(
-      leaders.map((leader) =>
-        getSingleShard(leader.client, leader.shard, key, cmp, includeValue, opts.useIndex),
-      ),
-    );
-    const results: GetResult[] = [];
-    for (const s of settled) {
-      if (s.status === 'fulfilled') {
-        results.push(s.value);
-      } else if (!(s.reason instanceof KeyNotFoundError)) {
-        throw s.reason;
-      }
-    }
-    if (results.length === 0) throw new KeyNotFoundError();
-    results.sort((a, b) => compareWithSlash(a.key, b.key));
-    switch (cmp) {
-      case ComparisonType.EQUAL:
-      case ComparisonType.CEILING:
-      case ComparisonType.HIGHER:
-        return results[0];
-      case ComparisonType.FLOOR:
-      case ComparisonType.LOWER:
-        return results[results.length - 1];
-      default:
-        throw new OxiaError(`unknown comparison type: ${cmp}`);
-    }
+    return toGetResult(await call(this.native.get(key, opts)));
   }
 
   /**
    * List every key in `[minKeyInclusive, maxKeyExclusive)`.
    *
    * Without a `partitionKey`, each shard is queried in parallel and the
-   * results are merged. Keys are returned in Oxia's hierarchical sort
-   * order — see https://oxia-db.github.io/docs/features/oxia-key-sorting
+   * results are merged. Keys are returned in the key order of the
+   * namespace — see https://oxia-db.github.io/docs/features/oxia-key-sorting
    *
    * Use {@link OxiaClient.rangeScan} if you also need the values.
    *
@@ -512,29 +382,16 @@ export class OxiaClient {
     opts: ListOptions = {},
   ): Promise<string[]> {
     this.ensureOpen();
-    const leaders =
-      opts.partitionKey !== undefined
-        ? [this.discovery.getLeaderForKey(opts.partitionKey, opts.partitionKey)]
-        : this.discovery.getAllShardLeaders();
-
-    const perShard = await Promise.all(
-      leaders.map((leader) =>
-        listFromShard(leader, minKeyInclusive, maxKeyExclusive, opts.useIndex),
-      ),
-    );
-    if (perShard.length === 1) return perShard[0];
-    const all = perShard.flat();
-    all.sort(compareWithSlash);
-    return all;
+    return await call(this.native.list(minKeyInclusive, maxKeyExclusive, opts));
   }
 
   /**
    * Stream records in `[minKeyInclusive, maxKeyExclusive)` as an
    * `AsyncIterable<GetResult>`.
    *
-   * Without a `partitionKey`, one streaming RPC is opened per shard and
-   * the results are merged in hierarchical key order. Break out of the
-   * `for await (...)` loop to cancel the remaining server streams.
+   * Without a `partitionKey`, every shard is scanned and the results are
+   * merged in the key order of the namespace. The scan starts when the
+   * iteration does; break out of the `for await (...)` loop to cancel it.
    *
    * Use {@link OxiaClient.list} if you only need the keys (cheaper).
    *
@@ -548,16 +405,18 @@ export class OxiaClient {
     opts: RangeScanOptions = {},
   ): AsyncIterable<GetResult> {
     this.ensureOpen();
-    const leaders =
-      opts.partitionKey !== undefined
-        ? [this.discovery.getLeaderForKey(opts.partitionKey, opts.partitionKey)]
-        : this.discovery.getAllShardLeaders();
-
-    const streams = leaders.map((leader) =>
-      rangeScanFromShard(leader, minKeyInclusive, maxKeyExclusive, opts.useIndex),
-    );
-    if (streams.length === 1) return streams[0];
-    return mergeSorted(streams, (a, b) => compareWithSlash(a.key, b.key));
+    const native = this.native;
+    return (async function* () {
+      const records = new Subscription(
+        native.rangeScan(minKeyInclusive, maxKeyExclusive, opts),
+        toGetResult,
+      );
+      try {
+        yield* records;
+      } finally {
+        records.close();
+      }
+    })();
   }
 
   /**
@@ -565,10 +424,14 @@ export class OxiaClient {
    * AsyncIterable that yields one {@link Notification} per change; the
    * returned object's `close()` method stops the subscription and ends
    * the iterator. Multiple subscriptions can run concurrently.
+   *
+   * The subscription is opened in the background. The operations issued
+   * after this call wait until it is in place — at most `requestTimeoutMs`
+   * — so the changes they make are notified.
    */
   getNotifications(): CloseableAsyncIterable<Notification> {
     this.ensureOpen();
-    return new NotificationStream(this.discovery);
+    return new Subscription(this.native.notifications(), toNotification);
   }
 
   /**
@@ -587,25 +450,28 @@ export class OxiaClient {
     if (!options.partitionKey) {
       throw new InvalidOptionsError('getSequenceUpdates requires a partitionKey');
     }
-    const leader = this.discovery.getLeaderForKey(options.partitionKey, options.partitionKey);
-    return new SequenceUpdatesStream(this.discovery, leader.shard, prefixKey);
+    return new Subscription(
+      this.native.sequenceUpdates(prefixKey, options.partitionKey),
+      (key: string) => key,
+    );
   }
 
   /**
-   * Release all resources held by the client: close any open sessions
-   * (triggering server-side removal of this client's ephemerals), stop
-   * the shard-assignment watcher, and close every gRPC channel.
+   * Release all resources held by the client: flush pending writes,
+   * close any open sessions (triggering server-side removal of this
+   * client's ephemerals), end its subscriptions, and close every
+   * connection.
    *
    * Idempotent. Any subsequent client call throws {@link OxiaError}.
    */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    // Close sessions first so the server cleans up ephemerals before the
-    // channels go away.
-    await this.sessionManager.close();
-    await this.discovery.close();
-    this.pool.close();
+    try {
+      await call(this.native.close());
+    } finally {
+      clearInterval(this.keepAlive);
+    }
   }
 
   private ensureOpen(): void {
@@ -615,121 +481,164 @@ export class OxiaClient {
   }
 }
 
-function coerceValue(v: string | Uint8Array): Uint8Array {
-  if (typeof v === 'string') return new TextEncoder().encode(v);
-  return v;
-}
+/** Any period does: the timer exists only to be pending. */
+const KEEP_ALIVE_INTERVAL_MS = 2 ** 30;
 
-function toSecondaryIndexes(indexes: Record<string, string> | undefined): SecondaryIndex[] {
-  if (!indexes) return [];
-  return Object.entries(indexes).map(([indexName, secondaryKey]) => ({
-    indexName,
-    secondaryKey,
-  }));
-}
-
-function toPutResult(requestedKey: string, resp: PutResponse): PutResult {
-  if (!resp.version) {
-    throw new OxiaError('put response missing version');
-  }
-  return {
-    key: resp.key ?? requestedKey,
-    version: versionFromProto(resp.version),
-  };
-}
-
-async function getSingleShard(
-  client: OxiaClientClient,
-  shard: number,
-  key: string,
-  cmp: KeyComparisonType,
-  includeValue: boolean,
-  useIndex: string | undefined,
-): Promise<GetResult> {
-  const stream = client.read({
-    shard: fromNumber(shard),
-    gets: [
-      {
-        key,
-        includeValue,
-        comparisonType: cmp,
-        secondaryIndexName: useIndex,
-      },
-    ],
-  });
-  const resp = await firstStreamMessage<ReadResponse>(stream);
-  const getRes = resp.gets[0];
-  checkStatus(getRes.status);
-  if (!getRes.version) {
-    throw new OxiaError('get response missing version');
-  }
-  return {
-    key: getRes.key ?? key,
-    value: getRes.value,
-    version: versionFromProto(getRes.version),
-  };
-}
-
-async function listFromShard(
-  leader: Leader,
-  minKeyInclusive: string,
-  maxKeyExclusive: string,
-  useIndex: string | undefined,
-): Promise<string[]> {
-  const stream = leader.client.list({
-    shard: fromNumber(leader.shard),
-    startInclusive: minKeyInclusive,
-    endExclusive: maxKeyExclusive,
-    secondaryIndexName: useIndex,
-    includeInternalKeys: false,
-  });
-  const keys: string[] = [];
-  for await (const resp of stream as AsyncIterable<ListResponse>) {
-    if (resp.keys?.length) keys.push(...resp.keys);
-  }
-  return keys;
-}
-
-async function* rangeScanFromShard(
-  leader: Leader,
-  minKeyInclusive: string,
-  maxKeyExclusive: string,
-  useIndex: string | undefined,
-): AsyncIterable<GetResult> {
-  const stream = leader.client.rangeScan({
-    shard: fromNumber(leader.shard),
-    startInclusive: minKeyInclusive,
-    endExclusive: maxKeyExclusive,
-    secondaryIndexName: useIndex,
-    includeInternalKeys: false,
-  });
+/**
+ * Awaits a native call, rethrowing its error as the class its `code`
+ * names.
+ */
+async function call<T>(promise: Promise<T>): Promise<T> {
   try {
-    for await (const resp of stream as AsyncIterable<RangeScanResponse>) {
-      for (const rec of resp.records ?? []) {
-        if (!rec.version) continue;
-        yield {
-          key: rec.key ?? '',
-          value: rec.value,
-          version: versionFromProto(rec.version),
-        };
-      }
-    }
-  } finally {
-    stream.cancel();
+    return await promise;
+  } catch (err) {
+    throw fromNative(err);
   }
 }
 
-function checkStatus(status: Status): void {
-  switch (status) {
-    case Status.OK:
-      return;
-    case Status.KEY_NOT_FOUND:
-      throw new KeyNotFoundError();
-    case Status.UNEXPECTED_VERSION_ID:
-      throw new UnexpectedVersionIdError();
-    case Status.SESSION_DOES_NOT_EXIST:
-      throw new SessionNotFoundError();
+function fromNative(err: unknown): unknown {
+  if (typeof err !== 'object' || err === null) return err;
+  const { code, message } = err as { code?: unknown; message?: string };
+  switch (code) {
+    case 'KeyNotFound':
+      return new KeyNotFoundError(message);
+    case 'UnexpectedVersionId':
+      return new UnexpectedVersionIdError(message);
+    case 'SessionNotFound':
+      return new SessionNotFoundError(message);
+    case 'InvalidOptions':
+      return new InvalidOptionsError(message);
+    case 'Oxia':
+      return new OxiaError(message);
     default:
-      throw new OxiaError(`unknown status: ${status}`);
+      return err;
+  }
+}
+
+function toVersion(version: NativeVersion): Version {
+  return new Version({
+    versionId: version.versionId,
+    modificationsCount: version.modificationsCount,
+    createdTimestamp: new Date(version.createdTimestamp),
+    modifiedTimestamp: new Date(version.modifiedTimestamp),
+    sessionId: version.sessionId,
+    clientIdentity: version.clientIdentity,
+  });
+}
+
+function toGetResult(record: NativeGetResult): GetResult {
+  return { key: record.key, value: record.value, version: toVersion(record.version) };
+}
+
+function toNotification(notification: NativeNotification): Notification {
+  return {
+    key: notification.key,
+    type: notification.type as NotificationType,
+    versionId: notification.versionId,
+    keyRangeEnd: notification.keyRangeEnd,
+  };
+}
+
+/**
+ * The bearer token in the credentials of `authentication`.
+ *
+ * @throws {@link InvalidOptionsError} if the credentials are anything but
+ *   a single `authorization: Bearer <token>` entry: the only kind the
+ *   client can send.
+ */
+async function bearerToken(authentication: Authentication): Promise<string> {
+  const entries = Object.entries(await authentication.generateCredentials());
+  const match =
+    entries.length === 1 && entries[0][0].toLowerCase() === 'authorization'
+      ? /^Bearer (.*)$/is.exec(entries[0][1])
+      : null;
+  if (match === null) {
+    throw new InvalidOptionsError(
+      'authentication credentials must be a single `authorization: Bearer <token>` entry',
+    );
+  }
+  return match[1];
+}
+
+/**
+ * Hands the native client the token of `authentication`, and a fresh one
+ * whenever it asks for it.
+ */
+async function tokenCache(authentication: Authentication): Promise<TokenCache> {
+  const tokens: TokenCache = new TokenCache(await bearerToken(authentication), () => {
+    bearerToken(authentication).then(
+      (token) => tokens.update(token),
+      // The last token obtained stays in use until a refresh succeeds.
+      () => tokens.update(),
+    );
+  });
+  return tokens;
+}
+
+/** The native end of a stream: batches of items, then `null`. */
+interface NativeStream<N> {
+  next(): Promise<N[] | null>;
+  close(): void;
+}
+
+/**
+ * Iterates over a native stream, one batch of items at a time.
+ *
+ * Concurrent `next()` calls share a pull, and take the items it brings in
+ * the order they were made.
+ */
+class Subscription<N, T> implements CloseableAsyncIterable<T> {
+  private batch: T[] = [];
+  private index = 0;
+  private pull?: Promise<void>;
+  private done = false;
+
+  constructor(
+    private readonly stream: NativeStream<N>,
+    private readonly convert: (item: N) => T,
+  ) {}
+
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return {
+      next: () => this.next(),
+      return: async (): Promise<IteratorResult<T, void>> => {
+        this.close();
+        return { value: undefined, done: true };
+      },
+    };
+  }
+
+  close(): void {
+    if (this.done) return;
+    this.done = true;
+    this.batch = [];
+    this.index = 0;
+    this.stream.close();
+  }
+
+  private async next(): Promise<IteratorResult<T, void>> {
+    for (;;) {
+      if (this.index < this.batch.length) {
+        return { value: this.batch[this.index++], done: false };
+      }
+      if (this.done) {
+        return { value: undefined, done: true };
+      }
+      this.pull ??= this.fetch().finally(() => {
+        this.pull = undefined;
+      });
+      await this.pull;
+    }
+  }
+
+  private async fetch(): Promise<void> {
+    const batch = await call(this.stream.next());
+    if (this.done) return;
+    if (batch === null) {
+      this.close();
+      return;
+    }
+    this.batch = batch.map(this.convert);
+    this.index = 0;
   }
 }

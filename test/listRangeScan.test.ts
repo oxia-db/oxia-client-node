@@ -9,7 +9,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { OxiaClient } from '../src/index.js';
-import { compareWithSlash } from '../src/internal/compare.js';
 import { OxiaContainer } from './oxiaContainer.js';
 
 const newKey = () => `/test-${randomUUID().replace(/-/g, '')}`;
@@ -77,37 +76,51 @@ describe('OxiaClient — list / rangeScan / deleteRange (multi-shard)', () => {
   });
 });
 
-describe('OxiaClient — hierarchical sort consistency across shards', () => {
-  // Isolated container: the server's hierarchical key encoding (count-of-/
-  // prefix) means ranges that span different slash-counts can bleed across
-  // unrelated prefixes. Any keys from other tests in the same server would
-  // skew this test's cross-shard merge assertion.
-  const container = new OxiaContainer(3);
+describe('OxiaClient — key order consistency across shards', () => {
+  // Isolated containers: a range spanning different slash-counts can bleed
+  // across unrelated prefixes under hierarchical key sorting, so keys from
+  // other tests would skew the comparison. The single-shard server is the
+  // reference: it returns its keys in the namespace's own order, with no
+  // merge on the client.
+  const single = new OxiaContainer(1);
+  const sharded = new OxiaContainer(3);
+  let reference: OxiaClient;
   let client: OxiaClient;
 
   beforeAll(async () => {
-    await container.start();
-    client = await OxiaClient.connect(container.serviceUrl());
+    await Promise.all([single.start(), sharded.start()]);
+    reference = await OxiaClient.connect(single.serviceUrl());
+    client = await OxiaClient.connect(sharded.serviceUrl());
   });
 
   afterAll(async () => {
+    await reference?.close();
     await client?.close();
-    await container.stop();
+    await Promise.all([single.stop(), sharded.stop()]);
   });
 
-  it('list preserves hierarchical ordering when it diverges from natural ordering', async () => {
+  it('list and rangeScan merge shards in the order a single shard keeps', async () => {
     const prefix = newKey();
+    // Hierarchical and natural order disagree on these, so a merge in the
+    // wrong order would show.
     const suffixes = ['/a', '/aa', '/a/b', '/a/b/c', '/aa/a', '/b', '/b/a', '/b/ab'];
-    const keys = suffixes.map((s) => prefix + s);
-    for (const k of keys) await client.put(k, 'v');
+    for (const s of suffixes) {
+      await reference.put(prefix + s, 'v');
+      await client.put(prefix + s, 'v');
+    }
 
     const lo = `${prefix}/`;
     const hi = `${prefix}/~/~/~/~`;
-    const expected = [...keys].sort(compareWithSlash);
+    const expected = await reference.list(lo, hi);
+    expect(expected).toHaveLength(suffixes.length);
+    // Guard: this test would silently pass if the server's order were the
+    // natural one.
+    expect([...expected].sort()).not.toEqual(expected);
     expect(await client.list(lo, hi)).toEqual(expected);
 
-    // Guard: this test would silently pass if hierarchical == natural.
-    expect([...keys].sort()).not.toEqual(expected);
+    const scanned: string[] = [];
+    for await (const r of client.rangeScan(lo, hi)) scanned.push(r.key);
+    expect(scanned).toEqual(expected);
   });
 });
 
