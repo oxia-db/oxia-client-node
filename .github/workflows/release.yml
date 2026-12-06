@@ -56,7 +56,7 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         if: ${{ !matrix.alpine }}
         with:
           node-version: 22
@@ -125,7 +125,7 @@ jobs:
 
       # npm Trusted Publishing needs npm 11.5.1+ and Node 22.14+: the npm
       # that Node 20 ships cannot exchange the OIDC token.
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: 'npm'
