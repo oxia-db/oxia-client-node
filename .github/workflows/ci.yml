@@ -22,7 +22,7 @@ jobs:
     name: Rust lints
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -40,7 +40,7 @@ jobs:
     name: Lint & typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
@@ -63,7 +63,7 @@ jobs:
       matrix:
         node: [20, 22, 24, 25]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The client itself is the Rust crate in rust/, built into the native
       # addon that the TypeScript code loads.
@@ -99,7 +99,7 @@ jobs:
     name: Test (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
