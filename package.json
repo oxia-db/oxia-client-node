@@ -68,7 +68,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
     "@napi-rs/cli": "^3.11.1",
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.6.11",
     "testcontainers": "^11.0.0",
     "typedoc": "^0.28.0",
     "typescript": "^6.0.0",
